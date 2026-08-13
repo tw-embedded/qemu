@@ -42,9 +42,23 @@ void gd_gl_area_draw(VirtualConsole *vc)
     QemuDmaBuf *dmabuf = vc->gfx.guest_fb.dmabuf;
 #endif
     int ww, wh, ws, y1, y2;
+    static FILE *dlog = NULL;
+    static int dc0 = 0, dc1 = 0;
+    int ci = qemu_console_get_index(vc->gfx.dcl.con);
+    if (!dlog) { dlog = fopen("_cache/gl_all.log", "w"); if (dlog) setbuf(dlog, NULL); }
 
-    if (!vc->gfx.gls) {
+    if (!vc->gfx.gls || vc->window) {
+        if (dlog && ci <= 1 && (ci == 0 ? dc0 : dc1) < 5) {
+            fprintf(dlog, "draw vc%d SKIP gls=%p win=%p\n", ci, vc->gfx.gls, (void*)vc->window);
+            if (ci==0) dc0++; else dc1++;
+        }
         return;
+    }
+    if (dlog && ci <= 1 && (ci == 0 ? dc0 : dc1) < 10) {
+        fprintf(dlog, "draw vc%d EXEC scanout=%d ds=%p tex=%u\n",
+                ci, vc->gfx.scanout_mode, (void*)vc->gfx.ds,
+                vc->gfx.ds ? vc->gfx.ds->texture : 0);
+        if (ci==0) dc0++; else dc1++;
     }
 
     gtk_gl_area_make_current(GTK_GL_AREA(vc->gfx.drawing_area));
@@ -112,6 +126,18 @@ void gd_gl_area_update(DisplayChangeListener *dcl,
         return;
     }
 
+    if (vc->window) {
+        /* Detached window: update Cairo surface and trigger draw on the
+         * overlay DrawingArea (not the GtkGLArea, so no GL pollution) */
+        if (vc->gfx.convert) {
+            pixman_image_composite(PIXMAN_OP_SRC, vc->gfx.ds->image,
+                                   NULL, vc->gfx.convert,
+                                   x, y, 0, 0, x, y, w, h);
+        }
+        gtk_widget_queue_draw_area(vc->gfx.drawing_area, x, y, w, h);
+        return;
+    }
+
     gtk_gl_area_make_current(GTK_GL_AREA(vc->gfx.drawing_area));
     surface_gl_update_texture(vc->gfx.gls, vc->gfx.ds, x, y, w, h);
     vc->gfx.glupdates++;
@@ -136,6 +162,11 @@ void gd_gl_area_refresh(DisplayChangeListener *dcl)
 
     graphic_hw_update(dcl->con);
 
+    if (vc->window) {
+        /* Detached window: skip GL queue_render, Cairo draw handles it */
+        return;
+    }
+
     if (vc->gfx.glupdates) {
         vc->gfx.glupdates = 0;
         gtk_gl_area_set_scanout_mode(vc, false);
@@ -158,10 +189,47 @@ void gd_gl_area_switch(DisplayChangeListener *dcl,
     }
 
     if (vc->gfx.gls) {
-        gtk_gl_area_make_current(GTK_GL_AREA(vc->gfx.drawing_area));
-        surface_gl_destroy_texture(vc->gfx.gls, vc->gfx.ds);
-        surface_gl_create_texture(vc->gfx.gls, surface);
+        GtkWidget *gl_widget = vc->window ? vc->tab_item : vc->gfx.drawing_area;
+        gtk_gl_area_make_current(GTK_GL_AREA(gl_widget));
+        if (!vc->window) {
+            surface_gl_destroy_texture(vc->gfx.gls, vc->gfx.ds);
+            surface_gl_create_texture(vc->gfx.gls, surface);
+        }
     }
+
+    if (vc->window) {
+        /* Detached window: create Cairo surface for software fallback */
+        if (vc->gfx.surface) {
+            cairo_surface_destroy(vc->gfx.surface);
+            vc->gfx.surface = NULL;
+        }
+        if (vc->gfx.convert) {
+            pixman_image_unref(vc->gfx.convert);
+            vc->gfx.convert = NULL;
+        }
+        if (surface->format == PIXMAN_x8r8g8b8) {
+            vc->gfx.surface = cairo_image_surface_create_for_data(
+                surface_data(surface), CAIRO_FORMAT_RGB24,
+                surface_width(surface), surface_height(surface),
+                surface_stride(surface));
+        } else {
+            vc->gfx.convert = pixman_image_create_bits(
+                PIXMAN_x8r8g8b8,
+                surface_width(surface), surface_height(surface), NULL, 0);
+            vc->gfx.surface = cairo_image_surface_create_for_data(
+                (void *)pixman_image_get_data(vc->gfx.convert),
+                CAIRO_FORMAT_RGB24,
+                pixman_image_get_width(vc->gfx.convert),
+                pixman_image_get_height(vc->gfx.convert),
+                pixman_image_get_stride(vc->gfx.convert));
+            pixman_image_composite(PIXMAN_OP_SRC, surface->image,
+                                   NULL, vc->gfx.convert,
+                                   0, 0, 0, 0, 0, 0,
+                                   pixman_image_get_width(vc->gfx.convert),
+                                   pixman_image_get_height(vc->gfx.convert));
+        }
+    }
+
     vc->gfx.ds = surface;
 
     if (resized) {
@@ -248,6 +316,10 @@ void gd_gl_area_scanout_texture(DisplayChangeListener *dcl,
 {
     VirtualConsole *vc = container_of(dcl, VirtualConsole, gfx.dcl);
 
+    if (vc->window) {
+        return;
+    }
+
     vc->gfx.x = x;
     vc->gfx.y = y;
     vc->gfx.w = w;
@@ -278,6 +350,10 @@ void gd_gl_area_scanout_flush(DisplayChangeListener *dcl,
 {
     VirtualConsole *vc = container_of(dcl, VirtualConsole, gfx.dcl);
 
+    if (vc->window) {
+        return;
+    }
+
     if (vc->gfx.guest_fb.dmabuf) {
         graphic_hw_gl_block(vc->gfx.dcl.con, true);
         vc->gfx.guest_fb.dmabuf->draw_submitted = true;
@@ -290,6 +366,10 @@ void gd_gl_area_scanout_dmabuf(DisplayChangeListener *dcl,
 {
 #ifdef CONFIG_GBM
     VirtualConsole *vc = container_of(dcl, VirtualConsole, gfx.dcl);
+
+    if (vc->window) {
+        return;
+    }
 
     gtk_gl_area_make_current(GTK_GL_AREA(vc->gfx.drawing_area));
     egl_dmabuf_import_texture(dmabuf);

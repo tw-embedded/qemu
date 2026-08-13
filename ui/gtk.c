@@ -784,7 +784,7 @@ static gboolean gd_draw_event(GtkWidget *widget, cairo_t *cr, void *opaque)
     int fbw, fbh;
 
 #if defined(CONFIG_OPENGL)
-    if (vc->gfx.gls) {
+    if (vc->gfx.gls && !vc->window) {
         if (gtk_use_gl_area) {
             /* invoke render callback please */
             return FALSE;
@@ -1411,7 +1411,36 @@ static void gd_detach_vc(GtkDisplayState *s, VirtualConsole *vc)
             vc->gfx.ectx = NULL;
         }
 #endif
-        gd_widget_reparent(s->notebook, vc->window, vc->tab_item);
+#if defined(CONFIG_OPENGL)
+        if (gtk_use_gl_area) {
+            GtkWidget *overlay = gtk_overlay_new();
+            GtkWidget *sw_area = gtk_drawing_area_new();
+
+            gtk_container_add(GTK_CONTAINER(vc->window), overlay);
+            gd_widget_reparent(s->notebook, overlay, vc->tab_item);
+
+            gtk_widget_add_events(sw_area,
+                                  GDK_POINTER_MOTION_MASK |
+                                  GDK_BUTTON_PRESS_MASK |
+                                  GDK_BUTTON_RELEASE_MASK |
+                                  GDK_BUTTON_MOTION_MASK |
+                                  GDK_ENTER_NOTIFY_MASK |
+                                  GDK_LEAVE_NOTIFY_MASK |
+                                  GDK_SCROLL_MASK |
+                                  GDK_SMOOTH_SCROLL_MASK |
+                                  GDK_KEY_PRESS_MASK);
+            gtk_widget_set_can_focus(sw_area, TRUE);
+            gtk_overlay_add_overlay(GTK_OVERLAY(overlay), sw_area);
+
+            vc->gfx.drawing_area = sw_area;
+            vc->focus = sw_area;
+            g_signal_connect(sw_area, "draw",
+                             G_CALLBACK(gd_draw_event), vc);
+        } else
+#endif
+        {
+            gd_widget_reparent(s->notebook, vc->window, vc->tab_item);
+        }
 
         g_signal_connect(vc->window, "delete-event",
                          G_CALLBACK(gd_tab_window_close), vc);
