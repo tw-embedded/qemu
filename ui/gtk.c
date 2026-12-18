@@ -784,7 +784,7 @@ static gboolean gd_draw_event(GtkWidget *widget, cairo_t *cr, void *opaque)
     int fbw, fbh;
 
 #if defined(CONFIG_OPENGL)
-    if (vc->gfx.gls && !vc->window) {
+    if (vc->gfx.gls && (!gtk_use_gl_area || !vc->window)) {
         if (gtk_use_gl_area) {
             /* invoke render callback please */
             return FALSE;
@@ -1302,22 +1302,30 @@ static gboolean gd_tab_window_close(GtkWidget *widget, GdkEvent *event,
     VirtualConsole *vc = opaque;
     GtkDisplayState *s = vc->s;
 
+#if defined(CONFIG_OPENGL)
+    if (vc->gfx.esurface) {
+        if (eglGetCurrentSurface(EGL_DRAW) == vc->gfx.esurface) {
+            if (!eglMakeCurrent(qemu_egl_display, EGL_NO_SURFACE,
+                                EGL_NO_SURFACE, EGL_NO_CONTEXT)) {
+                error_report("egl: cannot unbind console %s (error 0x%x)",
+                             vc->label, eglGetError());
+                return TRUE;
+            }
+        }
+        if (!eglDestroySurface(qemu_egl_display, vc->gfx.esurface)) {
+            error_report("egl: cannot release console %s surface (error 0x%x)",
+                         vc->label, eglGetError());
+            return TRUE;
+        }
+        vc->gfx.esurface = NULL;
+    }
+#endif
     gtk_widget_set_sensitive(vc->menu_item, true);
     gd_widget_reparent(vc->window, s->notebook, vc->tab_item);
     gtk_notebook_set_tab_label_text(GTK_NOTEBOOK(s->notebook),
                                     vc->tab_item, vc->label);
     gtk_widget_destroy(vc->window);
     vc->window = NULL;
-#if defined(CONFIG_OPENGL)
-    if (vc->gfx.esurface) {
-        eglDestroySurface(qemu_egl_display, vc->gfx.esurface);
-        vc->gfx.esurface = NULL;
-    }
-    if (vc->gfx.ectx) {
-        eglDestroyContext(qemu_egl_display, vc->gfx.ectx);
-        vc->gfx.ectx = NULL;
-    }
-#endif
     return TRUE;
 }
 
@@ -1403,12 +1411,26 @@ static void gd_detach_vc(GtkDisplayState *s, VirtualConsole *vc)
         vc->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
 #if defined(CONFIG_OPENGL)
         if (vc->gfx.esurface) {
-            eglDestroySurface(qemu_egl_display, vc->gfx.esurface);
+            if (eglGetCurrentSurface(EGL_DRAW) == vc->gfx.esurface) {
+                if (!eglMakeCurrent(qemu_egl_display, EGL_NO_SURFACE,
+                                    EGL_NO_SURFACE, EGL_NO_CONTEXT)) {
+                    error_report("egl: cannot unbind console %s (error 0x%x)",
+                                 vc->label, eglGetError());
+                    gtk_widget_destroy(vc->window);
+                    vc->window = NULL;
+                    gtk_widget_set_sensitive(vc->menu_item, true);
+                    return;
+                }
+            }
+            if (!eglDestroySurface(qemu_egl_display, vc->gfx.esurface)) {
+                error_report("egl: cannot release console %s surface (error 0x%x)",
+                             vc->label, eglGetError());
+                gtk_widget_destroy(vc->window);
+                vc->window = NULL;
+                gtk_widget_set_sensitive(vc->menu_item, true);
+                return;
+            }
             vc->gfx.esurface = NULL;
-        }
-        if (vc->gfx.ectx) {
-            eglDestroyContext(qemu_egl_display, vc->gfx.ectx);
-            vc->gfx.ectx = NULL;
         }
 #endif
 #if defined(CONFIG_OPENGL)

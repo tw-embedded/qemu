@@ -47,6 +47,8 @@ typedef struct VirtualGfxConsole {
     QemuGLShader *gls;
     EGLContext ectx;
     EGLSurface esurface;
+    GLuint egl_pending_texture;
+    bool egl_bind_failed;
     int glupdates;
     int x, y, w, h;
     egl_fb guest_fb;

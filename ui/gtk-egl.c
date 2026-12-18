@@ -41,6 +41,83 @@ static void gtk_egl_set_scanout_mode(VirtualConsole *vc, bool scanout)
 
 /** DisplayState Callbacks (opengl version) **/
 
+typedef struct GdEGLContext {
+    EGLDisplay display;
+    EGLContext context;
+    EGLSurface draw;
+    EGLSurface read;
+} GdEGLContext;
+
+static GdEGLContext gd_egl_context_save(void)
+{
+    return (GdEGLContext) {
+        .display = eglGetCurrentDisplay(),
+        .context = eglGetCurrentContext(),
+        .draw = eglGetCurrentSurface(EGL_DRAW),
+        .read = eglGetCurrentSurface(EGL_READ),
+    };
+}
+
+static void gd_egl_context_restore(GdEGLContext *saved)
+{
+    if (eglGetCurrentContext() == saved->context &&
+        eglGetCurrentSurface(EGL_DRAW) == saved->draw &&
+        eglGetCurrentSurface(EGL_READ) == saved->read &&
+        eglGetCurrentDisplay() == saved->display) {
+        return;
+    }
+
+    /* Restore nested calls, but release ownership at the outermost callback. */
+    if (!eglMakeCurrent(saved->display != EGL_NO_DISPLAY ?
+                        saved->display : qemu_egl_display,
+                        saved->draw, saved->read, saved->context)) {
+        error_report("egl: cannot restore context (error 0x%x): thread=%d",
+                     eglGetError(), qemu_get_thread_id());
+    }
+}
+
+G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(GdEGLContext, gd_egl_context_restore)
+
+static bool gd_egl_bind(VirtualConsole *vc)
+{
+    EGLContext current_context = eglGetCurrentContext();
+    EGLSurface current_draw = eglGetCurrentSurface(EGL_DRAW);
+    EGLSurface current_read = eglGetCurrentSurface(EGL_READ);
+
+    if (!vc->gfx.ectx) {
+        return false;
+    }
+    if (!eglMakeCurrent(qemu_egl_display, vc->gfx.esurface,
+                        vc->gfx.esurface, vc->gfx.ectx)) {
+        EGLint error = eglGetError();
+        if (!vc->gfx.egl_bind_failed) {
+            error_report("egl: cannot bind console %s (error 0x%x): "
+                         "thread=%d target_context=%p target_surface=%p "
+                         "current_context=%p current_draw=%p current_read=%p "
+                         "detached=%d",
+                         vc->label, error, qemu_get_thread_id(),
+                         vc->gfx.ectx, vc->gfx.esurface, current_context,
+                         current_draw, current_read, vc->window != NULL);
+        }
+        vc->gfx.egl_bind_failed = true;
+        return false;
+    }
+    if (vc->gfx.egl_bind_failed) {
+        error_report("egl: console %s binding recovered (thread=%d)",
+                     vc->label, qemu_get_thread_id());
+        vc->gfx.egl_bind_failed = false;
+    }
+    if (vc->gfx.egl_pending_texture) {
+        glDeleteTextures(1, &vc->gfx.egl_pending_texture);
+        vc->gfx.egl_pending_texture = 0;
+    }
+    if (vc->gfx.gls && vc->gfx.ds && !vc->gfx.ds->texture) {
+        surface_gl_create_texture(vc->gfx.gls, vc->gfx.ds);
+        vc->gfx.glupdates++;
+    }
+    return true;
+}
+
 void gd_egl_init(VirtualConsole *vc)
 {
     GdkWindow *gdk_window = gtk_widget_get_window(vc->gfx.drawing_area);
@@ -53,11 +130,23 @@ void gd_egl_init(VirtualConsole *vc)
         return;
     }
 
-    vc->gfx.ectx = qemu_egl_init_ctx();
+    g_auto(GdEGLContext) saved = gd_egl_context_save();
+
+    if (!vc->gfx.ectx) {
+        vc->gfx.ectx = qemu_egl_init_ctx();
+        if (!vc->gfx.ectx) {
+            return;
+        }
+    }
     vc->gfx.esurface = qemu_egl_init_surface_x11
         (vc->gfx.ectx, (EGLNativeWindowType)x11_window);
-
-    assert(vc->gfx.esurface);
+    if (vc->gfx.esurface) {
+        error_report("egl: initialized console %s: thread=%d context=%p "
+                     "surface=%p x11_window=0x%lx detached=%d",
+                     vc->label, qemu_get_thread_id(), vc->gfx.ectx,
+                     vc->gfx.esurface, (unsigned long)x11_window,
+                     vc->window != NULL);
+    }
 }
 
 void gd_egl_draw(VirtualConsole *vc)
@@ -68,7 +157,9 @@ void gd_egl_draw(VirtualConsole *vc)
 #endif
     int ww, wh;
 
-    if (!vc->gfx.gls) {
+    g_auto(GdEGLContext) saved = gd_egl_context_save();
+
+    if (!vc->gfx.gls || !vc->gfx.esurface || !gd_egl_bind(vc)) {
         return;
     }
 
@@ -106,9 +197,6 @@ void gd_egl_draw(VirtualConsole *vc)
         if (!vc->gfx.ds) {
             return;
         }
-        eglMakeCurrent(qemu_egl_display, vc->gfx.esurface,
-                       vc->gfx.esurface, vc->gfx.ectx);
-
         surface_gl_setup_viewport(vc->gfx.gls, vc->gfx.ds, ww, wh);
         surface_gl_render_texture(vc->gfx.gls, vc->gfx.ds);
 
@@ -125,13 +213,15 @@ void gd_egl_update(DisplayChangeListener *dcl,
                    int x, int y, int w, int h)
 {
     VirtualConsole *vc = container_of(dcl, VirtualConsole, gfx.dcl);
+    g_auto(GdEGLContext) saved = gd_egl_context_save();
 
     if (!vc->gfx.gls || !vc->gfx.ds) {
         return;
     }
 
-    eglMakeCurrent(qemu_egl_display, vc->gfx.esurface,
-                   vc->gfx.esurface, vc->gfx.ectx);
+    if (!gd_egl_bind(vc)) {
+        return;
+    }
     surface_gl_update_texture(vc->gfx.gls, vc->gfx.ds, x, y, w, h);
     vc->gfx.glupdates++;
 }
@@ -148,10 +238,16 @@ void gd_egl_refresh(DisplayChangeListener *dcl)
         if (!vc->gfx.esurface) {
             return;
         }
-        vc->gfx.gls = qemu_gl_init_shader();
-        if (vc->gfx.ds) {
-            surface_gl_destroy_texture(vc->gfx.gls, vc->gfx.ds);
-            surface_gl_create_texture(vc->gfx.gls, vc->gfx.ds);
+        g_auto(GdEGLContext) saved = gd_egl_context_save();
+
+        if (!gd_egl_bind(vc)) {
+            return;
+        }
+        if (!vc->gfx.gls) {
+            vc->gfx.gls = qemu_gl_init_shader();
+            if (vc->gfx.ds) {
+                surface_gl_create_texture(vc->gfx.gls, vc->gfx.ds);
+            }
         }
 #ifdef CONFIG_GBM
         if (vc->gfx.guest_fb.dmabuf) {
@@ -164,6 +260,11 @@ void gd_egl_refresh(DisplayChangeListener *dcl)
     graphic_hw_update(dcl->con);
 
     if (vc->gfx.glupdates) {
+        g_auto(GdEGLContext) saved = gd_egl_context_save();
+
+        if (!gd_egl_bind(vc)) {
+            return;
+        }
         vc->gfx.glupdates = 0;
         gtk_egl_set_scanout_mode(vc, false);
         gd_egl_draw(vc);
@@ -175,6 +276,7 @@ void gd_egl_switch(DisplayChangeListener *dcl,
 {
     VirtualConsole *vc = container_of(dcl, VirtualConsole, gfx.dcl);
     bool resized = true;
+    g_auto(GdEGLContext) saved = gd_egl_context_save();
 
     trace_gd_switch(vc->label, surface_width(surface), surface_height(surface));
 
@@ -183,14 +285,19 @@ void gd_egl_switch(DisplayChangeListener *dcl,
         surface_height(vc->gfx.ds) == surface_height(surface)) {
         resized = false;
     }
-    eglMakeCurrent(qemu_egl_display, vc->gfx.esurface,
-                   vc->gfx.esurface, vc->gfx.ectx);
-
-    surface_gl_destroy_texture(vc->gfx.gls, vc->gfx.ds);
-    vc->gfx.ds = surface;
     if (vc->gfx.gls) {
-        surface_gl_create_texture(vc->gfx.gls, vc->gfx.ds);
+        if (gd_egl_bind(vc)) {
+            surface_gl_destroy_texture(vc->gfx.gls, vc->gfx.ds);
+            surface_gl_create_texture(vc->gfx.gls, surface);
+        } else if (vc->gfx.ds && vc->gfx.ds->texture) {
+            /* The console frees the old surface after this callback. */
+            assert(!vc->gfx.egl_pending_texture);
+            vc->gfx.egl_pending_texture = vc->gfx.ds->texture;
+            vc->gfx.ds->texture = 0;
+        }
+        vc->gfx.glupdates++;
     }
+    vc->gfx.ds = surface;
 
     if (resized) {
         gd_update_windowsize(vc);
@@ -201,16 +308,22 @@ QEMUGLContext gd_egl_create_context(DisplayGLCtx *dgc,
                                     QEMUGLParams *params)
 {
     VirtualConsole *vc = container_of(dgc, VirtualConsole, gfx.dgc);
+    g_auto(GdEGLContext) saved = gd_egl_context_save();
 
-    eglMakeCurrent(qemu_egl_display, vc->gfx.esurface,
-                   vc->gfx.esurface, vc->gfx.ectx);
+    if (!gd_egl_bind(vc)) {
+        return NULL;
+    }
     return qemu_egl_create_context(dgc, params);
 }
 
 void gd_egl_scanout_disable(DisplayChangeListener *dcl)
 {
     VirtualConsole *vc = container_of(dcl, VirtualConsole, gfx.dcl);
+    g_auto(GdEGLContext) saved = gd_egl_context_save();
 
+    if (!gd_egl_bind(vc)) {
+        return;
+    }
     vc->gfx.w = 0;
     vc->gfx.h = 0;
     gtk_egl_set_scanout_mode(vc, false);
@@ -223,6 +336,7 @@ void gd_egl_scanout_texture(DisplayChangeListener *dcl,
                             uint32_t w, uint32_t h)
 {
     VirtualConsole *vc = container_of(dcl, VirtualConsole, gfx.dcl);
+    g_auto(GdEGLContext) saved = gd_egl_context_save();
 
     vc->gfx.x = x;
     vc->gfx.y = y;
@@ -230,8 +344,9 @@ void gd_egl_scanout_texture(DisplayChangeListener *dcl,
     vc->gfx.h = h;
     vc->gfx.y0_top = backing_y_0_top;
 
-    eglMakeCurrent(qemu_egl_display, vc->gfx.esurface,
-                   vc->gfx.esurface, vc->gfx.ectx);
+    if (!gd_egl_bind(vc)) {
+        return;
+    }
 
     gtk_egl_set_scanout_mode(vc, true);
     egl_fb_setup_for_tex(&vc->gfx.guest_fb, backing_width, backing_height,
@@ -243,9 +358,11 @@ void gd_egl_scanout_dmabuf(DisplayChangeListener *dcl,
 {
 #ifdef CONFIG_GBM
     VirtualConsole *vc = container_of(dcl, VirtualConsole, gfx.dcl);
+    g_auto(GdEGLContext) saved = gd_egl_context_save();
 
-    eglMakeCurrent(qemu_egl_display, vc->gfx.esurface,
-                   vc->gfx.esurface, vc->gfx.ectx);
+    if (!gd_egl_bind(vc)) {
+        return;
+    }
 
     egl_dmabuf_import_texture(dmabuf);
     if (!dmabuf->texture) {
@@ -268,7 +385,11 @@ void gd_egl_cursor_dmabuf(DisplayChangeListener *dcl,
 {
 #ifdef CONFIG_GBM
     VirtualConsole *vc = container_of(dcl, VirtualConsole, gfx.dcl);
+    g_auto(GdEGLContext) saved = gd_egl_context_save();
 
+    if (!gd_egl_bind(vc)) {
+        return;
+    }
     if (dmabuf) {
         egl_dmabuf_import_texture(dmabuf);
         if (!dmabuf->texture) {
@@ -297,6 +418,7 @@ void gd_egl_scanout_flush(DisplayChangeListener *dcl,
     VirtualConsole *vc = container_of(dcl, VirtualConsole, gfx.dcl);
     GdkWindow *window;
     int ww, wh;
+    g_auto(GdEGLContext) saved = gd_egl_context_save();
 
     if (!vc->gfx.scanout_mode) {
         return;
@@ -305,8 +427,9 @@ void gd_egl_scanout_flush(DisplayChangeListener *dcl,
         return;
     }
 
-    eglMakeCurrent(qemu_egl_display, vc->gfx.esurface,
-                   vc->gfx.esurface, vc->gfx.ectx);
+    if (!vc->gfx.esurface || !gd_egl_bind(vc)) {
+        return;
+    }
 
     window = gtk_widget_get_window(vc->gfx.drawing_area);
     ww = gdk_window_get_width(window);
